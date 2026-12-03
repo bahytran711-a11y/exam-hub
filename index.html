@@ -112,62 +112,55 @@
     .header-inner {
       max-width: 1240px;
       margin: 0 auto;
-      padding: 13px 16px 12px;
+      padding: 10px 16px;
       display: flex;
-      flex-wrap: wrap;
       align-items: center;
-      justify-content: space-between;
+      justify-content: flex-end;
       gap: 12px;
     }
 
-    .brand {
+    .header-menu-wrap {
       position: relative;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 750;
-      font-size: 1.08rem;
-      letter-spacing: -0.01em;
+      display: inline-block;
     }
 
-    .brand::before {
-      content: "";
-      position: absolute;
-      left: -10px;
-      top: 50%;
-      transform: translateY(-50%);
-      width: 130px;
-      height: 36px;
-      background: radial-gradient(circle, rgba(16, 185, 129, 0.22) 0%, transparent 72%);
-      filter: blur(8px);
-      pointer-events: none;
-      z-index: -1;
-    }
-
-    .brand-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--emerald);
-      box-shadow: 0 0 12px rgba(16, 185, 129, 0.85);
-    }
-
-    .brand-tag {
-      font-size: 0.72rem;
-      font-weight: 700;
-      color: var(--amber);
-      background: var(--amber-dim);
-      border: 1px solid var(--amber-border);
-      padding: 2px 9px;
-      border-radius: 999px;
-      letter-spacing: 0.01em;
-    }
-
-    .header-actions {
-      display: flex;
-      flex-wrap: wrap;
+    .header-menu-toggle {
       gap: 8px;
-      align-items: center;
+      padding: 8px 15px;
+    }
+
+    .header-menu-toggle[aria-expanded="true"] {
+      background: var(--green-dim);
+      border-color: var(--green);
+      color: var(--green-bright);
+    }
+
+    .header-dropdown {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      min-width: 215px;
+      background: var(--card-bg);
+      border: 1px solid var(--green-border);
+      border-radius: 13px;
+      padding: 7px;
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+      box-shadow: 0 16px 38px rgba(0, 0, 0, 0.65);
+      z-index: 60;
+    }
+
+    .header-dropdown.open {
+      display: flex;
+    }
+
+    .header-dropdown .nav-btn {
+      width: 100%;
+      justify-content: flex-start;
+      border-radius: 9px;
+      padding: 9px 13px;
+      font-size: 0.85rem;
     }
 
     .nav-btn {
@@ -284,12 +277,7 @@
         gap: 14px;
         margin-top: 12px;
       }
-      .header-actions {
-        width: 100%;
-      }
-      .header-actions > * {
-        flex: 1 1 calc(50% - 6px);
-      }
+
     }
 
     .card {
@@ -1195,16 +1183,7 @@
 
     @media (max-width: 640px) {
       .header-inner {
-        padding: 10px 12px;
-        gap: 8px;
-      }
-      .header-actions {
-        gap: 6px;
-      }
-      .header-actions > * {
-        flex: 1 1 calc(50% - 4px);
-        padding: 7px 10px;
-        font-size: 0.78rem;
+        padding: 8px 12px;
       }
       .app-layout,
       .app-layout.sidebar-collapsed {
@@ -1275,6 +1254,9 @@
       }
     }
   </style>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onload="if (typeof renderKatexMath === 'function') renderKatexMath();"></script>
 </head>
 <body>
   <div class="top-progress-track" aria-hidden="true">
@@ -1282,28 +1264,28 @@
   </div>
   <header>
     <div class="header-inner">
-      <div class="brand">
-        <span class="brand-dot"></span>
-        <span>Exam Hub</span>
-        <span class="brand-tag">Mộc sinh Hỏa</span>
-      </div>
-      <div class="header-actions">
-        <button type="button" class="nav-btn" id="btnToggleSidebar">
-          <span>Kho đề</span>
+      <div class="header-menu-wrap" id="headerMenuWrap">
+        <button type="button" class="nav-btn header-menu-toggle" id="btnHeaderMenuToggle" aria-expanded="false" aria-haspopup="true">
+          <span>☰ Công cụ</span>
         </button>
-        <label class="nav-btn" style="margin:0;">
-          <span>Nạp JSON</span>
-          <input type="file" id="importExamFile" accept=".json" hidden />
-        </label>
-        <button type="button" class="nav-btn" id="btnPasteJson">
-          <span>Dán JSON</span>
-        </button>
-        <button type="button" class="nav-btn" id="btnBatchImages" title="Gắn nhiều hình ảnh nhanh vào các câu của đề hiện tại">
-          <span>Gắn ảnh hàng loạt</span>
-        </button>
-        <button type="button" class="nav-btn primary-pill" id="btnOpenGist">
-          <span>Đồng bộ Gist</span>
-        </button>
+        <div class="header-dropdown" id="headerDropdownMenu" role="menu">
+          <button type="button" class="nav-btn" id="btnToggleSidebar" role="menuitem">
+            <span>Kho đề</span>
+          </button>
+          <label class="nav-btn" style="margin:0;" role="menuitem">
+            <span>Nạp JSON</span>
+            <input type="file" id="importExamFile" accept=".json" hidden />
+          </label>
+          <button type="button" class="nav-btn" id="btnPasteJson" role="menuitem">
+            <span>Dán JSON</span>
+          </button>
+          <button type="button" class="nav-btn" id="btnBatchImages" title="Gắn nhiều hình ảnh nhanh vào các câu của đề hiện tại" role="menuitem">
+            <span>Gắn ảnh hàng loạt</span>
+          </button>
+          <button type="button" class="nav-btn primary-pill" id="btnOpenGist" role="menuitem">
+            <span>Đồng bộ Gist</span>
+          </button>
+        </div>
       </div>
     </div>
   </header>
@@ -2657,6 +2639,7 @@
           </div>
         `).join("")}
       `;
+      renderKatexMath(box);
     }
 
     function renderQuestionNav() {
@@ -2973,6 +2956,8 @@
         saveJson(KEYS.NOTES, state.notes);
         state.updatedAt = touchUpdatedAt();
       };
+
+      renderKatexMath(area);
     }
 
     function applySidebarLayout() {
@@ -3255,6 +3240,31 @@
 
       e.preventDefault();
       await handleImageFileForCurrentQuestion(imageFile);
+    });
+
+    const headerMenuWrap = document.getElementById("headerMenuWrap");
+    const btnHeaderMenuToggle = document.getElementById("btnHeaderMenuToggle");
+    const headerDropdownMenu = document.getElementById("headerDropdownMenu");
+
+    function setHeaderMenuOpen(isOpen) {
+      headerDropdownMenu.classList.toggle("open", isOpen);
+      btnHeaderMenuToggle.setAttribute("aria-expanded", String(isOpen));
+    }
+
+    btnHeaderMenuToggle.onclick = (e) => {
+      e.stopPropagation();
+      const willOpen = !headerDropdownMenu.classList.contains("open");
+      setHeaderMenuOpen(willOpen);
+    };
+
+    document.addEventListener("click", (e) => {
+      if (headerMenuWrap && !headerMenuWrap.contains(e.target)) {
+        setHeaderMenuOpen(false);
+      }
+    });
+
+    headerDropdownMenu.querySelectorAll("button").forEach(btn => {
+      btn.addEventListener("click", () => setHeaderMenuOpen(false));
     });
 
     document.getElementById("btnToggleSidebar").onclick = () => {
@@ -3590,6 +3600,7 @@
     document.addEventListener("keydown", e => {
       if (e.key === "Escape") {
         document.getElementById("imgLightbox").classList.remove("open");
+        setHeaderMenuOpen(false);
       }
       if (document.querySelector(".modal-backdrop.open")) return;
       const tag = document.activeElement?.tagName;
@@ -3623,14 +3634,40 @@
         .replace(/"/g, "&quot;");
     }
 
+    function renderKatexMath(rootEl) {
+      if (typeof renderMathInElement !== "function") return;
+      const targets = rootEl
+        ? [rootEl]
+        : [document.getElementById("questionArea"), document.getElementById("theoryBox")].filter(Boolean);
+      targets.forEach(el => {
+        renderMathInElement(el, {
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "$", right: "$", display: false }
+          ],
+          throwOnError: false
+        });
+      });
+    }
+
     function formatScientificHtml(str) {
-      let s = escapeHtml(str ?? "");
-      s = s.replace(/^(Câu\s+\d+[\.:]?\s*(?:\([^)]*\)|\[[^\]]*\])?[\.:]?)\s+/i, "$1<br>");
-      s = s.replace(/\r?\n/g, "<br>");
-      s = s.replace(/\b([LtcmRτ])_([a-zA-Z0-9đáướcCuFe]+)\b/g, "$1<sub>$2</sub>");
-      s = s.replace(/\b(t|τ|m)([012x])\b/g, "$1<sub>$2</sub>");
-      s = s.replace(/([0-9a-zA-Z\)\]]+)\^([+-]?[0-9a-zA-Z]+)/g, "$1<sup>$2</sup>");
-      return s;
+      const raw = String(str ?? "");
+      // Tách các đoạn toán học $...$ hoặc $$...$$ để giữ nguyên cú pháp LaTeX cho KaTeX render
+      const segments = raw.split(/(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g);
+      return segments.map((seg, idx) => {
+        if (idx % 2 === 1) {
+          return escapeHtml(seg);
+        }
+        let s = escapeHtml(seg);
+        if (idx === 0) {
+          s = s.replace(/^(Câu\s+\d+[\.:]?\s*(?:\([^)]*\)|\[[^\]]*\])?[\.:]?)\s+/i, "$1<br>");
+        }
+        s = s.replace(/\r?\n/g, "<br>");
+        s = s.replace(/\b([LtcmRτ])_([a-zA-Z0-9đáướcCuFe]+)\b/g, "$1<sub>$2</sub>");
+        s = s.replace(/\b(t|τ|m)([012x])\b/g, "$1<sub>$2</sub>");
+        s = s.replace(/([0-9a-zA-Z\)\]]+)\^([+-]?[0-9a-zA-Z]+)/g, "$1<sup>$2</sup>");
+        return s;
+      }).join("");
     }
 
     function parseStatementsFromQuestion(qText) {
@@ -3651,5 +3688,6 @@
 
     renderAll();
   </script>
+  <script src="ai-importer.js"></script>
 </body>
 </html>
