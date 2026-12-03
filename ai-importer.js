@@ -1,12 +1,12 @@
-// ai-importer.js - Module AI bóc tách đề (Text + Ảnh + File PDF/TXT/JSON) sang JSON & nạp trực tiếp vào Exam Hub
+// ai-importer.js - Module AI bóc tách đề (Text + Ảnh + File PDF/TXT/JSON) sang JSON & tự cắt gắn ảnh vào câu hỏi
 (function () {
   const GEMINI_KEY_STORAGE = "exam_hub_v4_gemini_key";
   const DEFAULT_MODEL = "gemini-2.5-flash";
   const PDFJS_CDN = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
   const PDFJS_WORKER_CDN = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
-  let aiSelectedImages = []; // Lưu danh sách { dataUrl, mimeType, base64, name }
-  let aiAttachedFiles = [];  // Lưu danh sách { name, type, size, textContent }
+  let aiSelectedImages = []; // { dataUrl, mimeType, base64, name, width, height }
+  let aiAttachedFiles = [];  // { name, type, pagesCount, textContent }
   let pdfJsLoadingPromise = null;
 
   function getGeminiKey() {
@@ -43,6 +43,26 @@
     return pdfJsLoadingPromise;
   }
 
+  function resizeCanvasToDataUrl(sourceCanvas, maxW = 1400, maxH = 1800, quality = 0.88) {
+    const ratio = Math.min(1, maxW / sourceCanvas.width, maxH / sourceCanvas.height);
+    const outW = Math.max(1, Math.round(sourceCanvas.width * ratio));
+    const outH = Math.max(1, Math.round(sourceCanvas.height * ratio));
+
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = outW;
+    outCanvas.height = outH;
+    const ctx = outCanvas.getContext("2d");
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.drawImage(sourceCanvas, 0, 0, outW, outH);
+
+    return {
+      dataUrl: outCanvas.toDataURL("image/jpeg", quality),
+      width: outW,
+      height: outH
+    };
+  }
+
   async function renderPdfFileToAiImages(file, onProgress) {
     const pdfjsLib = await ensurePdfJsLoaded();
     const arrayBuffer = await file.arrayBuffer();
@@ -55,35 +75,26 @@
         onProgress(pageNum, totalPages, file.name);
       }
       const page = await pdf.getPage(pageNum);
-      const viewport = page.getViewport({ scale: 1.5 });
+      const viewport = page.getViewport({ scale: 1.6 });
       const canvas = document.createElement("canvas");
-      canvas.width = Math.round(viewport.width);
-      canvas.height = Math.round(viewport.height);
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
       const ctx = canvas.getContext("2d");
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       await page.render({ canvasContext: ctx, viewport }).promise;
 
-      let dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-      if (typeof compressImageToBase64 === "function") {
-        const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.88));
-        if (blob) {
-          dataUrl = await compressImageToBase64(blob, {
-            maxWidth: 1280,
-            maxHeight: 1600,
-            quality: 0.85
-          });
-        }
-      }
-
-      const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      const compressed = resizeCanvasToDataUrl(canvas, 1400, 1800, 0.88);
+      const match = compressed.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
       if (match) {
         const item = {
-          dataUrl,
+          dataUrl: compressed.dataUrl,
           mimeType: match[1],
           base64: match[2],
-          name: `${file.name} - Trang ${pageNum}`
+          name: `${file.name} - Trang ${pageNum}`,
+          width: compressed.width,
+          height: compressed.height
         };
         aiSelectedImages.push(item);
         added.push(item);
@@ -91,6 +102,114 @@
     }
 
     return added;
+  }
+
+  function cropImageByBox2d(sourceImgDataUrl, box2d, padRatio = 0.02) {
+    return new Promise((resolve) => {
+      if (!sourceImgDataUrl || !Array.isArray(box2d) || box2d.length !== 4) {
+        resolve(null);
+        return;
+      }
+      let [ymin, xmin, ymax, xmax] = box2d.map(Number);
+      if ([ymin, xmin, ymax, xmax].some((v) => Number.isNaN(v))) {
+        resolve(null);
+        return;
+      }
+
+      // Normalize if model returned 0..1 instead of 0..1000
+      if (Math.max(ymin, xmin, ymax, xmax) <= 1.0) {
+        ymin *= 1000;
+        xmin *= 1000;
+        ymax *= 1000;
+        xmax *= 1000;
+      }
+
+      const pad = padRatio * 1000;
+      ymin = Math.max(0, Math.min(1000, ymin - pad));
+      xmin = Math.max(0, Math.min(1000, xmin - pad));
+      ymax = Math.max(0, Math.min(1000, ymax + pad));
+      xmax = Math.max(0, Math.min(1000, xmax + pad));
+
+      if (xmax <= xmin + 10 || ymax <= ymin + 10) {
+        resolve(null);
+        return;
+      }
+
+      const img = new Image();
+      img.onload = () => {
+        const sx = Math.max(0, Math.floor((xmin / 1000) * img.width));
+        const sy = Math.max(0, Math.floor((ymin / 1000) * img.height));
+        const sw = Math.min(img.width - sx, Math.max(1, Math.ceil(((xmax - xmin) / 1000) * img.width)));
+        const sh = Math.min(img.height - sy, Math.max(1, Math.ceil(((ymax - ymin) / 1000) * img.height)));
+
+        const cropCanvas = document.createElement("canvas");
+        cropCanvas.width = sw;
+        cropCanvas.height = sh;
+        const ctx = cropCanvas.getContext("2d");
+        ctx.fillStyle = "#FFFFFF";
+        ctx.fillRect(0, 0, sw, sh);
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+
+        resolve(cropCanvas.toDataURL("image/jpeg", 0.9));
+      };
+      img.onerror = () => resolve(null);
+      img.src = sourceImgDataUrl;
+    });
+  }
+
+  async function attachCroppedImagesToExamQuestions(parsedExam, sourceImages) {
+    if (!parsedExam || !Array.isArray(parsedExam.bai_tap) || !Array.isArray(sourceImages) || !sourceImages.length) {
+      return parsedExam;
+    }
+
+    for (const q of parsedExam.bai_tap) {
+      if (!q || typeof q !== "object") continue;
+
+      const crops = [];
+      const rawCrop = q.visual_crop || q.crop || null;
+      const cropList = Array.isArray(rawCrop) ? rawCrop : (rawCrop ? [rawCrop] : []);
+
+      for (const c of cropList) {
+        if (!c || typeof c !== "object") continue;
+        let idx = -1;
+        if (typeof c.source_index === "number") {
+          idx = c.source_index;
+        } else if (typeof c.page_index === "number") {
+          idx = c.page_index;
+        } else if (typeof c.image_index === "number") {
+          idx = c.image_index;
+        } else if (typeof c.image_ref === "string") {
+          const m = c.image_ref.match(/(\d+)/);
+          if (m) {
+            const num = parseInt(m[1], 10);
+            idx = sourceImages[num] ? num : (sourceImages[num - 1] ? num - 1 : -1);
+          }
+        }
+
+        const box = c.box_2d || c.box || c.bbox || null;
+        if (idx >= 0 && idx < sourceImages.length && Array.isArray(box) && box.length === 4) {
+          const croppedUrl = await cropImageByBox2d(sourceImages[idx].dataUrl, box);
+          if (croppedUrl) {
+            crops.push(croppedUrl);
+          }
+        }
+      }
+
+      if (crops.length > 0) {
+        const primaryImg = crops[0];
+        q.image = primaryImg;
+        q.img = primaryImg;
+        q.hinh_anh = primaryImg;
+        q.imageUrl = primaryImg;
+        q.images = crops;
+      }
+
+      // Clean temporary helper fields so JSON stays neat
+      delete q.visual_crop;
+      delete q.crop;
+    }
+
+    return parsedExam;
   }
 
   function injectAIControls() {
@@ -267,10 +386,11 @@
         r.onload = () => res(r.result);
         r.readAsDataURL(file);
       });
-      const dataUrl = await new Promise((res) => {
+
+      const compressed = await new Promise((res) => {
         const img = new Image();
         img.onload = () => {
-          const ratio = Math.min(1, 1280 / img.width, 1280 / img.height);
+          const ratio = Math.min(1, 1400 / img.width, 1800 / img.height);
           const w = Math.max(1, Math.round(img.width * ratio));
           const h = Math.max(1, Math.round(img.height * ratio));
           const c = document.createElement("canvas");
@@ -280,19 +400,21 @@
           ctx.fillStyle = "#FFFFFF";
           ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
-          res(c.toDataURL("image/jpeg", 0.85));
+          res({ dataUrl: c.toDataURL("image/jpeg", 0.88), width: w, height: h });
         };
-        img.onerror = () => res(rawDataUrl);
+        img.onerror = () => res({ dataUrl: rawDataUrl, width: 0, height: 0 });
         img.src = rawDataUrl;
       });
 
-      const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      const match = compressed.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
       if (match) {
         aiSelectedImages.push({
-          dataUrl,
+          dataUrl: compressed.dataUrl,
           mimeType: match[1],
           base64: match[2],
-          name: file.name || `anh-${aiSelectedImages.length + 1}.png`
+          name: file.name || `anh-${aiSelectedImages.length + 1}.png`,
+          width: compressed.width,
+          height: compressed.height
         });
       }
     }
@@ -387,9 +509,9 @@
     const grid = document.getElementById("aiImagePreviewGrid");
     if (!grid) return;
     grid.innerHTML = aiSelectedImages.map((img, idx) => `
-      <div style="position:relative; border:1px solid var(--border); border-radius:8px; padding:4px; background:var(--bg-elevated);" title="${img.name}">
+      <div style="position:relative; border:1px solid var(--border); border-radius:8px; padding:4px; background:var(--bg-elevated);" title="[#${idx}] ${img.name}">
         <img src="${img.dataUrl}" style="width:74px; height:58px; object-fit:cover; border-radius:6px; display:block;" />
-        <div class="muted" style="font-size:0.66rem; max-width:74px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${img.name}</div>
+        <div class="muted" style="font-size:0.66rem; max-width:74px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">#${idx} ${img.name}</div>
         <button type="button" data-remove-ai-img="${idx}" style="position:absolute; top:-6px; right:-6px; width:20px; height:20px; padding:0; border-radius:50%; background:var(--danger); color:#fff; border:none; font-size:0.7rem;">✕</button>
       </div>
     `).join("");
@@ -471,11 +593,8 @@
       .replace(/```\s*$/i, "")
       .trim();
 
-    // Remove trailing commas before } or ]
     s = s.replace(/,\s*([}\]])/g, "$1");
 
-    // Escape invalid backslashes inside double-quoted strings (e.g. LaTeX \text, \frac, \Delta, \alpha)
-    // Valid JSON escapes after \ are: " \ / b f n r t uXXXX
     let out = "";
     let inString = false;
     for (let i = 0; i < s.length; i++) {
@@ -495,16 +614,7 @@
         if (next === "u" && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) {
           out += ch;
         } else if (['"', "\\", "/", "b", "f", "n", "r", "t"].includes(next)) {
-          // If it's \t followed by 'ext' (LaTeX \text), escape the backslash so \t doesn't become a tab
-          if (next === "t" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
-            out += "\\\\";
-          } else if (next === "f" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
-            out += "\\\\";
-          } else if (next === "b" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
-            out += "\\\\";
-          } else if (next === "r" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
-            out += "\\\\";
-          } else if (next === "n" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
+          if (["t", "f", "b", "r", "n"].includes(next) && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
             out += "\\\\";
           } else {
             out += ch;
@@ -524,9 +634,7 @@
       out += ch;
     }
 
-    // Also fix trailing commas again after string cleanup
-    out = out.replace(/,\s*([}\]])/g, "$1");
-    return out;
+    return out.replace(/,\s*([}\]])/g, "$1");
   }
 
   function parseGeminiExamJson(rawText) {
@@ -542,7 +650,6 @@
       try {
         return JSON.parse(repaired);
       } catch (err2) {
-        // Fallback: extract outermost {...} block
         const start = repaired.indexOf("{");
         const end = repaired.lastIndexOf("}");
         if (start !== -1 && end !== -1 && end > start) {
@@ -567,13 +674,13 @@
     const rawText = document.getElementById("aiRawTextInput").value.trim();
     const attachedText = aiAttachedFiles
       .filter(f => f.textContent && f.textContent.trim())
-      .map(f => `--- File: ${f.name} ---
-${f.textContent.trim()}`)
+      .map(f => `--- File: ${f.name} ---\n${f.textContent.trim()}`)
       .join("\n\n");
 
     const combinedText = [attachedText, rawText].filter(Boolean).join("\n\n");
+    const snapshotImages = aiSelectedImages.slice();
 
-    if (!combinedText && aiSelectedImages.length === 0) {
+    if (!combinedText && snapshotImages.length === 0) {
       if (typeof showToast === "function") showToast("Hãy add file PDF/văn bản, thêm ảnh hoặc dán nội dung đề!");
       return;
     }
@@ -582,12 +689,16 @@ ${f.textContent.trim()}`)
     const titleHint = document.getElementById("aiTitleHint").value.trim();
     const runBtn = document.getElementById("btnRunAiParse");
 
-    setAiStatus("⏳ Gemini đang đọc file/trang đề, phân tích hình ảnh và chuẩn hóa JSON...", false);
+    setAiStatus("⏳ Gemini đang đọc đề, khoanh vùng hình ảnh minh họa và chuẩn hóa JSON...", false);
     runBtn.disabled = true;
+
+    const imageCatalog = snapshotImages.map((img, i) => `source_index=${i}: "${img.name}"`).join(", ");
 
     const systemInstruction = `
 Bạn là công cụ chuyển đổi đề thi THPTQG Việt Nam sang định dạng JSON chuẩn cho ứng dụng Exam Hub.
 CHỈ trả về duy nhất 1 JSON Object hợp lệ, KHÔNG bọc trong markdown \`\`\`json, KHÔNG thêm lời dẫn.
+
+Danh sách ảnh/trang đầu vào: [${imageCatalog || "Không có ảnh"}]
 
 Cấu trúc JSON bắt buộc:
 {
@@ -603,7 +714,11 @@ Cấu trúc JSON bắt buộc:
       "id": "q1",
       "type": "mcq",
       "question": "Nội dung câu hỏi (dùng LaTeX $...$ cho công thức toán/lý)",
-      "options": ["A. ...", "B. ...", "C. ...", "D. ..."]
+      "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
+      "visual_crop": {
+        "source_index": 0,
+        "box_2d": [ymin, xmin, ymax, xmax]
+      }
     },
     {
       "id": "q2",
@@ -635,21 +750,22 @@ Cấu trúc JSON bắt buộc:
 }
 
 Quy tắc quan trọng:
-1. Nếu đề gốc có sẵn đáp án/lời giải, hãy trích xuất chính xác. Nếu đề gốc CHƯA có đáp án/lời giải, hãy tự giải chính xác từng câu dựa trên cả văn bản và hình ảnh (đồ thị, bảng số liệu, mạch điện) rồi điền vào "dap_an_giai_thich".
-2. Phân loại đúng "type":
+1. TỰ ĐỘNG GẮN HÌNH CHO CÂU HỎI: Nếu câu hỏi có hình vẽ, đồ thị, bảng số liệu, mạch điện, thí nghiệm, hình học... nằm trên ảnh/trang nào, hãy điền "visual_crop" với "source_index" (0-based) và "box_2d": [ymin, xmin, ymax, xmax] theo thang tọa độ chuẩn hóa 0 đến 1000 (0 là trên cùng/trái nhất, 1000 là dưới cùng/phải nhất), bao trọn vùng hình vẽ/đồ thị/bảng số liệu đó (không cắt lẹm chữ trong hình). Nếu câu hỏi KHÔNG có hình vẽ riêng thì bỏ qua trường "visual_crop".
+2. Nếu đề gốc có sẵn đáp án/lời giải, hãy trích xuất chính xác. Nếu đề gốc CHƯA có đáp án/lời giải, hãy tự giải chính xác từng câu dựa trên cả văn bản và hình ảnh rồi điền vào "dap_an_giai_thich".
+3. Phân loại đúng "type":
    - Trắc nghiệm 4 lựa chọn A, B, C, D -> "mcq" (options phải bắt đầu bằng "A. ", "B. ", "C. ", "D. ").
    - Câu hỏi có các ý a), b), c), d) yêu cầu xét Đúng/Sai -> "true_false".
    - Câu hỏi điền số / trả lời ngắn -> "fill".
    - Câu tự luận dài -> "essay".
-3. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\Delta U = Q + A$, $3,4 \cdot 10^5\text{ J/kg}$).
+4. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\\Delta U = Q + A$, $3,4 \\cdot 10^5\\text{ J/kg}$).
 `;
 
     const parts = [{ text: systemInstruction }];
     if (combinedText) {
       parts.push({ text: "Nội dung văn bản đề bài:\n" + combinedText });
     }
-    aiSelectedImages.forEach((img, i) => {
-      parts.push({ text: `Trang / Hình ảnh số ${i + 1} (${img.name}):` });
+    snapshotImages.forEach((img, i) => {
+      parts.push({ text: `Ảnh/Trang số ${i} (${img.name}):` });
       parts.push({
         inline_data: {
           mime_type: img.mimeType,
@@ -678,7 +794,10 @@ Quy tắc quan trọng:
       }
 
       const rawJsonStr = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      const parsedExam = parseGeminiExamJson(rawJsonStr);
+      let parsedExam = parseGeminiExamJson(rawJsonStr);
+
+      setAiStatus("✂️ Đang tự động cắt và gắn hình ảnh minh họa vào từng câu hỏi...", false);
+      parsedExam = await attachCroppedImagesToExamQuestions(parsedExam, snapshotImages);
 
       const mode = document.querySelector('input[name="aiImportMode"]:checked')?.value || "new";
       if (mode === "append") {
