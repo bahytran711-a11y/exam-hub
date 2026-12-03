@@ -348,8 +348,7 @@ Quy tắc quan trọng:
 
     const parts = [{ text: systemInstruction }];
     if (rawText) {
-      parts.push({ text: "Nội dung văn bản đề bài:
-" + rawText });
+      parts.push({ text: "Nội dung văn bản đề bài:\n" + rawText });
     }
     aiSelectedImages.forEach((img, i) => {
       parts.push({ text: `Hình ảnh số ${i + 1}:` });
