@@ -461,13 +461,9 @@
       .filter(f => f.textContent && f.textContent.trim())
       .map(f => `--- File: ${f.name} ---
 ${f.textContent.trim()}`)
-      .join("
+      .join("\n\n");
 
-");
-
-    const combinedText = [attachedText, rawText].filter(Boolean).join("
-
-");
+    const combinedText = [attachedText, rawText].filter(Boolean).join("\n\n");
 
     if (!combinedText && aiSelectedImages.length === 0) {
       if (typeof showToast === "function") showToast("Hãy add file PDF/văn bản, thêm ảnh hoặc dán nội dung đề!");
@@ -542,8 +538,7 @@ Quy tắc quan trọng:
 
     const parts = [{ text: systemInstruction }];
     if (combinedText) {
-      parts.push({ text: "Nội dung văn bản đề bài:
-" + combinedText });
+      parts.push({ text: "Nội dung văn bản đề bài:\n" + combinedText });
     }
     aiSelectedImages.forEach((img, i) => {
       parts.push({ text: `Trang / Hình ảnh số ${i + 1} (${img.name}):` });
