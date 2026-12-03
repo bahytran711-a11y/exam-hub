@@ -1,9 +1,13 @@
-// ai-importer.js - Module AI bóc tách đề (Text + Ảnh) sang JSON & nạp trực tiếp vào Exam Hub
+// ai-importer.js - Module AI bóc tách đề (Text + Ảnh + File PDF/TXT/JSON) sang JSON & nạp trực tiếp vào Exam Hub
 (function () {
   const GEMINI_KEY_STORAGE = "exam_hub_v4_gemini_key";
   const DEFAULT_MODEL = "gemini-2.5-flash";
+  const PDFJS_CDN = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+  const PDFJS_WORKER_CDN = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 
   let aiSelectedImages = []; // Lưu danh sách { dataUrl, mimeType, base64, name }
+  let aiAttachedFiles = [];  // Lưu danh sách { name, type, size, textContent }
+  let pdfJsLoadingPromise = null;
 
   function getGeminiKey() {
     return (localStorage.getItem(GEMINI_KEY_STORAGE) || "").trim();
@@ -13,9 +17,82 @@
     localStorage.setItem(GEMINI_KEY_STORAGE, String(key || "").trim());
   }
 
-  // 1. Tạo UI: nút mở AI trên menu, ô nhập API Key trong modal Gist, và Modal AI Importer
+  function ensurePdfJsLoaded() {
+    if (window.pdfjsLib) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_CDN;
+      return Promise.resolve(window.pdfjsLib);
+    }
+    if (pdfJsLoadingPromise) return pdfJsLoadingPromise;
+
+    pdfJsLoadingPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = PDFJS_CDN;
+      script.async = true;
+      script.onload = () => {
+        if (window.pdfjsLib) {
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_CDN;
+          resolve(window.pdfjsLib);
+        } else {
+          reject(new Error("Không khởi tạo được thư viện đọc PDF."));
+        }
+      };
+      script.onerror = () => reject(new Error("Không tải được thư viện đọc PDF (kiểm tra kết nối mạng)."));
+      document.head.appendChild(script);
+    });
+
+    return pdfJsLoadingPromise;
+  }
+
+  async function renderPdfFileToAiImages(file, onProgress) {
+    const pdfjsLib = await ensurePdfJsLoaded();
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const totalPages = pdf.numPages;
+    const added = [];
+
+    for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+      if (typeof onProgress === "function") {
+        onProgress(pageNum, totalPages, file.name);
+      }
+      const page = await pdf.getPage(pageNum);
+      const viewport = page.getViewport({ scale: 1.5 });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(viewport.width);
+      canvas.height = Math.round(viewport.height);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      await page.render({ canvasContext: ctx, viewport }).promise;
+
+      let dataUrl = "";
+      if (typeof compressImageToBase64 === "function") {
+        dataUrl = await compressImageToBase64(canvas.toDataURL("image/png"), {
+          maxWidth: 1280,
+          maxHeight: 1600,
+          quality: 0.85
+        });
+      } else {
+        dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+      }
+
+      const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (match) {
+        const item = {
+          dataUrl,
+          mimeType: match[1],
+          base64: match[2],
+          name: `${file.name} - Trang ${pageNum}`
+        };
+        aiSelectedImages.push(item);
+        added.push(item);
+      }
+    }
+
+    return added;
+  }
+
   function injectAIControls() {
-    // 1a. Thêm nút "AI Bóc tách đề" vào dropdown menu góc trên bên phải
     const dropdown = document.getElementById("headerDropdownMenu");
     if (dropdown && !document.getElementById("btnOpenAiImporter")) {
       const btn = document.createElement("button");
@@ -29,7 +106,6 @@
         document.getElementById("btnHeaderMenuToggle")?.setAttribute("aria-expanded", "false");
         openAiImporterModal();
       };
-      // Chèn ngay dưới nút Dán JSON
       const pasteBtn = document.getElementById("btnPasteJson");
       if (pasteBtn && pasteBtn.nextSibling) {
         dropdown.insertBefore(btn, pasteBtn.nextSibling);
@@ -38,7 +114,6 @@
       }
     }
 
-    // 1b. Thêm ô nhập Gemini API Key vào modal Gist (chỉ lưu localStorage, không đẩy lên Gist)
     const gistInput = document.getElementById("gistId");
     if (gistInput && !document.getElementById("geminiApiKeyInput")) {
       const wrapper = document.createElement("div");
@@ -63,15 +138,14 @@
       };
     }
 
-    // 1c. Tạo Modal AI Bóc tách đề
     if (!document.getElementById("aiImporterModal")) {
       const modalBackdrop = document.createElement("div");
       modalBackdrop.className = "modal-backdrop";
       modalBackdrop.id = "aiImporterModal";
       modalBackdrop.innerHTML = `
-        <div class="modal" style="max-width: 640px;">
+        <div class="modal" style="max-width: 650px;">
           <div class="card-title">
-            <span>✨ AI Bóc tách đề (Text & Ảnh) → JSON</span>
+            <span>✨ AI Bóc tách đề (File PDF / Ảnh / Text) → JSON</span>
             <button type="button" class="secondary" style="padding:4px 9px;" id="btnCloseAiModal">✕</button>
           </div>
 
@@ -113,22 +187,29 @@
           </div>
 
           <div style="margin-bottom:10px;">
-            <label class="muted" style="display:block; margin-bottom:4px;"><b>1. Dán nội dung đề / đáp án thô (nếu có):</b></label>
-            <textarea id="aiRawTextInput" rows="5" placeholder="Dán câu hỏi, các lựa chọn A B C D, hoặc lời giải vào đây..."></textarea>
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px; flex-wrap:wrap; gap:6px;">
+              <label class="muted"><b>1. Add file đề (PDF, TXT, MD, JSON hoặc nhiều ảnh):</b></label>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <label class="nav-btn primary-pill" style="margin:0; padding:5px 11px; font-size:0.78rem; border-radius:8px; cursor:pointer;">
+                  <span>📄 Chọn file PDF / Văn bản</span>
+                  <input type="file" id="aiDocFileInput" accept=".pdf,.txt,.md,.json,text/plain,application/pdf,application/json" multiple hidden />
+                </label>
+                <label class="secondary" style="padding:5px 10px; font-size:0.78rem; border-radius:8px; cursor:pointer; border:1px solid var(--border); background:var(--card-bg-2); color:var(--ink);">
+                  <span>🖼️ Chọn ảnh</span>
+                  <input type="file" id="aiImageFileInput" accept="image/*" multiple hidden />
+                </label>
+              </div>
+            </div>
+            <div id="aiPasteDropZone" tabindex="0" style="border:1.5px dashed var(--green-border); border-radius:10px; padding:10px; text-align:center; background:rgba(34,197,94,0.05); cursor:pointer;">
+              <span class="muted" style="font-size:0.8rem;">Kéo thả file <b>.pdf</b>, <b>.txt</b>, <b>.json</b> hoặc ảnh vào đây — hoặc bấm vào rồi nhấn <span class="kbd-chip">Ctrl+V</span> để dán ảnh</span>
+            </div>
+            <div id="aiAttachedFilesList" style="display:flex; flex-direction:column; gap:6px; margin-top:8px;"></div>
+            <div id="aiImagePreviewGrid" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;"></div>
           </div>
 
           <div style="margin-bottom:12px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px; flex-wrap:wrap; gap:6px;">
-              <label class="muted"><b>2. Ảnh chụp đề / đồ thị / mạch điện:</b></label>
-              <label class="secondary" style="padding:5px 10px; font-size:0.78rem; border-radius:8px; cursor:pointer; border:1px solid var(--border); background:var(--card-bg-2); color:var(--ink);">
-                <span>+ Chọn ảnh từ máy</span>
-                <input type="file" id="aiImageFileInput" accept="image/*" multiple hidden />
-              </label>
-            </div>
-            <div id="aiPasteDropZone" tabindex="0" style="border:1.5px dashed var(--green-border); border-radius:10px; padding:10px; text-align:center; background:rgba(34,197,94,0.05); cursor:pointer;">
-              <span class="muted" style="font-size:0.8rem;">Bấm vào đây rồi nhấn <span class="kbd-chip">Ctrl+V</span> để dán ảnh chụp màn hình, hoặc kéo thả ảnh vào</span>
-            </div>
-            <div id="aiImagePreviewGrid" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;"></div>
+            <label class="muted" style="display:block; margin-bottom:4px;"><b>2. Dán thêm nội dung đề / đáp án thô (tùy chọn):</b></label>
+            <textarea id="aiRawTextInput" rows="4" placeholder="Dán thêm câu hỏi, đáp án, hoặc ghi chú nếu cần..."></textarea>
           </div>
 
           <div id="aiStatusBanner" class="muted" style="display:none; padding:9px 12px; border-radius:9px; background:var(--bg-elevated); border:1px solid var(--border); margin-bottom:10px;"></div>
@@ -154,6 +235,8 @@
       const appendRadio = document.querySelector('input[name="aiImportMode"][value="append"]');
       if (appendRadio) appendRadio.disabled = state.exams.length === 0;
     }
+    renderAiAttachedFiles();
+    renderAiImagePreviews();
     document.getElementById("aiImporterModal").classList.add("open");
   }
 
@@ -161,10 +244,22 @@
     document.getElementById("aiImporterModal")?.classList.remove("open");
   }
 
+  function setAiStatus(msg, isError = false) {
+    const statusEl = document.getElementById("aiStatusBanner");
+    if (!statusEl) return;
+    if (!msg) {
+      statusEl.style.display = "none";
+      statusEl.textContent = "";
+      return;
+    }
+    statusEl.style.display = "block";
+    statusEl.style.color = isError ? "var(--danger)" : "var(--green-bright)";
+    statusEl.textContent = msg;
+  }
+
   async function addImageFilesToAiQueue(files) {
     for (const file of files) {
-      if (!file.type.startsWith("image/")) continue;
-      // Tận dụng hàm compressImageToBase64 có sẵn trong index.html nếu có
+      if (!file || !file.type || !file.type.startsWith("image/")) continue;
       const dataUrl = typeof compressImageToBase64 === "function"
         ? await compressImageToBase64(file, { maxWidth: 1280, maxHeight: 1280, quality: 0.85 })
         : await new Promise((res) => {
@@ -186,12 +281,97 @@
     renderAiImagePreviews();
   }
 
+  async function handleIncomingFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (!files.length) return;
+
+    const runBtn = document.getElementById("btnRunAiParse");
+    if (runBtn) runBtn.disabled = true;
+
+    try {
+      for (const file of files) {
+        const lowerName = (file.name || "").toLowerCase();
+        const isPdf = file.type === "application/pdf" || lowerName.endsWith(".pdf");
+        const isImage = file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(lowerName);
+
+        if (isPdf) {
+          setAiStatus(`⏳ Đang đọc file PDF "${file.name}" và chuyển các trang thành ảnh...`);
+          const renderedPages = await renderPdfFileToAiImages(file, (cur, total, fname) => {
+            setAiStatus(`⏳ Đang xử lý "${fname}" — trang ${cur}/${total}...`);
+          });
+          aiAttachedFiles.push({
+            name: file.name,
+            type: "PDF",
+            pagesCount: renderedPages.length,
+            textContent: ""
+          });
+          renderAiAttachedFiles();
+          renderAiImagePreviews();
+          setAiStatus(`✅ Đã tách xong ${renderedPages.length} trang từ "${file.name}". Sẵn sàng bóc tách!`);
+        } else if (isImage) {
+          await addImageFilesToAiQueue([file]);
+        } else {
+          const textContent = await file.text();
+          aiAttachedFiles.push({
+            name: file.name,
+            type: lowerName.endsWith(".json") ? "JSON" : "TEXT",
+            pagesCount: 0,
+            textContent
+          });
+          renderAiAttachedFiles();
+          if (typeof showToast === "function") showToast(`Đã đính kèm file "${file.name}"!`);
+        }
+      }
+    } catch (err) {
+      setAiStatus("❌ Lỗi xử lý file: " + (err.message || "Không đọc được file."), true);
+    } finally {
+      if (runBtn) runBtn.disabled = false;
+    }
+  }
+
+  function renderAiAttachedFiles() {
+    const box = document.getElementById("aiAttachedFilesList");
+    if (!box) return;
+    if (!aiAttachedFiles.length) {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = aiAttachedFiles.map((f, idx) => {
+      const meta = f.type === "PDF"
+        ? `PDF • ${f.pagesCount} trang đã chuyển sang ảnh`
+        : `${f.type} • ${f.textContent.length.toLocaleString()} ký tự`;
+      return `
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border:1px solid var(--green-border); border-radius:9px; background:rgba(34,197,94,0.08);">
+          <div style="min-width:0;">
+            <div style="font-size:0.84rem; font-weight:700; color:var(--ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">📎 ${f.name}</div>
+            <div class="muted" style="font-size:0.75rem;">${meta}</div>
+          </div>
+          <button type="button" class="danger-ghost" data-remove-ai-file="${idx}">Gỡ</button>
+        </div>
+      `;
+    }).join("");
+
+    box.querySelectorAll("[data-remove-ai-file]").forEach(btn => {
+      btn.onclick = () => {
+        const idx = parseInt(btn.getAttribute("data-remove-ai-file"), 10);
+        const removed = aiAttachedFiles[idx];
+        if (removed && removed.type === "PDF" && removed.pagesCount > 0) {
+          aiSelectedImages = aiSelectedImages.filter(img => !img.name.startsWith(`${removed.name} - Trang `));
+          renderAiImagePreviews();
+        }
+        aiAttachedFiles.splice(idx, 1);
+        renderAiAttachedFiles();
+      };
+    });
+  }
+
   function renderAiImagePreviews() {
     const grid = document.getElementById("aiImagePreviewGrid");
     if (!grid) return;
     grid.innerHTML = aiSelectedImages.map((img, idx) => `
-      <div style="position:relative; border:1px solid var(--border); border-radius:8px; padding:4px; background:var(--bg-elevated);">
+      <div style="position:relative; border:1px solid var(--border); border-radius:8px; padding:4px; background:var(--bg-elevated);" title="${img.name}">
         <img src="${img.dataUrl}" style="width:74px; height:58px; object-fit:cover; border-radius:6px; display:block;" />
+        <div class="muted" style="font-size:0.66rem; max-width:74px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px;">${img.name}</div>
         <button type="button" data-remove-ai-img="${idx}" style="position:absolute; top:-6px; right:-6px; width:20px; height:20px; padding:0; border-radius:50%; background:var(--danger); color:#fff; border:none; font-size:0.7rem;">✕</button>
       </div>
     `).join("");
@@ -216,14 +396,20 @@
       };
     });
 
-    const fileInput = document.getElementById("aiImageFileInput");
-    fileInput.onchange = async (e) => {
-      await addImageFilesToAiQueue(Array.from(e.target.files || []));
+    const docFileInput = document.getElementById("aiDocFileInput");
+    docFileInput.onchange = async (e) => {
+      await handleIncomingFiles(e.target.files);
+      e.target.value = "";
+    };
+
+    const imgFileInput = document.getElementById("aiImageFileInput");
+    imgFileInput.onchange = async (e) => {
+      await handleIncomingFiles(e.target.files);
       e.target.value = "";
     };
 
     const dropZone = document.getElementById("aiPasteDropZone");
-    dropZone.onclick = () => fileInput.click();
+    dropZone.onclick = () => docFileInput.click();
     dropZone.addEventListener("dragover", (e) => {
       e.preventDefault();
       dropZone.style.borderColor = "var(--green-bright)";
@@ -234,27 +420,26 @@
     dropZone.addEventListener("drop", async (e) => {
       e.preventDefault();
       dropZone.style.borderColor = "var(--green-border)";
-      await addImageFilesToAiQueue(Array.from(e.dataTransfer?.files || []));
+      await handleIncomingFiles(e.dataTransfer?.files);
     });
 
-    // Bắt sự kiện Ctrl+V khi modal AI đang mở (chặn sự kiện paste mặc định của web)
     document.addEventListener("paste", async (e) => {
       const modal = document.getElementById("aiImporterModal");
       if (!modal || !modal.classList.contains("open")) return;
       const items = e.clipboardData?.items;
       if (!items) return;
-      const imgFiles = [];
+      const pastedFiles = [];
       for (const item of items) {
-        if (item.type && item.type.startsWith("image/")) {
+        if (item.kind === "file") {
           const f = item.getAsFile();
-          if (f) imgFiles.push(f);
+          if (f) pastedFiles.push(f);
         }
       }
-      if (imgFiles.length > 0) {
+      if (pastedFiles.length > 0) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        await addImageFilesToAiQueue(imgFiles);
-        if (typeof showToast === "function") showToast(`Đã thêm ${imgFiles.length} ảnh vào hàng đợi AI!`);
+        await handleIncomingFiles(pastedFiles);
+        if (typeof showToast === "function") showToast(`Đã nhận ${pastedFiles.length} file/ảnh từ clipboard!`);
       }
     }, true);
 
@@ -272,19 +457,28 @@
     }
 
     const rawText = document.getElementById("aiRawTextInput").value.trim();
-    if (!rawText && aiSelectedImages.length === 0) {
-      if (typeof showToast === "function") showToast("Hãy dán nội dung đề hoặc thêm ít nhất 1 ảnh!");
+    const attachedText = aiAttachedFiles
+      .filter(f => f.textContent && f.textContent.trim())
+      .map(f => `--- File: ${f.name} ---
+${f.textContent.trim()}`)
+      .join("
+
+");
+
+    const combinedText = [attachedText, rawText].filter(Boolean).join("
+
+");
+
+    if (!combinedText && aiSelectedImages.length === 0) {
+      if (typeof showToast === "function") showToast("Hãy add file PDF/văn bản, thêm ảnh hoặc dán nội dung đề!");
       return;
     }
 
     const subjectHint = document.getElementById("aiSubjectHint").value;
     const titleHint = document.getElementById("aiTitleHint").value.trim();
-    const statusEl = document.getElementById("aiStatusBanner");
     const runBtn = document.getElementById("btnRunAiParse");
 
-    statusEl.style.display = "block";
-    statusEl.style.color = "var(--green-bright)";
-    statusEl.textContent = "⏳ Gemini đang đọc đề, phân tích hình ảnh và chuẩn hóa JSON...";
+    setAiStatus("⏳ Gemini đang đọc file/trang đề, phân tích hình ảnh và chuẩn hóa JSON...", false);
     runBtn.disabled = true;
 
     const systemInstruction = `
@@ -343,15 +537,16 @@ Quy tắc quan trọng:
    - Câu hỏi có các ý a), b), c), d) yêu cầu xét Đúng/Sai -> "true_false".
    - Câu hỏi điền số / trả lời ngắn -> "fill".
    - Câu tự luận dài -> "essay".
-3. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\\Delta U = Q + A$, $3,4 \\cdot 10^5\\text{ J/kg}$).
+3. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\Delta U = Q + A$, $3,4 \cdot 10^5\text{ J/kg}$).
 `;
 
     const parts = [{ text: systemInstruction }];
-    if (rawText) {
-      parts.push({ text: "Nội dung văn bản đề bài:\n" + rawText });
+    if (combinedText) {
+      parts.push({ text: "Nội dung văn bản đề bài:
+" + combinedText });
     }
     aiSelectedImages.forEach((img, i) => {
-      parts.push({ text: `Hình ảnh số ${i + 1}:` });
+      parts.push({ text: `Trang / Hình ảnh số ${i + 1} (${img.name}):` });
       parts.push({
         inline_data: {
           mime_type: img.mimeType,
@@ -391,15 +586,15 @@ Quy tắc quan trọng:
         addExamToLibrary(parsedExam);
       }
 
-      // Reset form sau khi nạp thành công
       document.getElementById("aiRawTextInput").value = "";
       aiSelectedImages = [];
+      aiAttachedFiles = [];
+      renderAiAttachedFiles();
       renderAiImagePreviews();
-      statusEl.style.display = "none";
+      setAiStatus("");
       closeAiImporterModal();
     } catch (err) {
-      statusEl.style.color = "var(--danger)";
-      statusEl.textContent = "❌ Lỗi: " + (err.message || "Không thể bóc tách đề.");
+      setAiStatus("❌ Lỗi: " + (err.message || "Không thể bóc tách đề."), true);
     } finally {
       runBtn.disabled = false;
     }
