@@ -65,15 +65,16 @@
 
       await page.render({ canvasContext: ctx, viewport }).promise;
 
-      let dataUrl = "";
+      let dataUrl = canvas.toDataURL("image/jpeg", 0.85);
       if (typeof compressImageToBase64 === "function") {
-        dataUrl = await compressImageToBase64(canvas.toDataURL("image/png"), {
-          maxWidth: 1280,
-          maxHeight: 1600,
-          quality: 0.85
-        });
-      } else {
-        dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+        const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.88));
+        if (blob) {
+          dataUrl = await compressImageToBase64(blob, {
+            maxWidth: 1280,
+            maxHeight: 1600,
+            quality: 0.85
+          });
+        }
       }
 
       const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
@@ -459,8 +460,7 @@
     const rawText = document.getElementById("aiRawTextInput").value.trim();
     const attachedText = aiAttachedFiles
       .filter(f => f.textContent && f.textContent.trim())
-      .map(f => `--- File: ${f.name} ---
-${f.textContent.trim()}`)
+      .map(f => `--- File: ${f.name} ---\n${f.textContent.trim()}`)
       .join("\n\n");
 
     const combinedText = [attachedText, rawText].filter(Boolean).join("\n\n");
@@ -533,7 +533,7 @@ Quy tắc quan trọng:
    - Câu hỏi có các ý a), b), c), d) yêu cầu xét Đúng/Sai -> "true_false".
    - Câu hỏi điền số / trả lời ngắn -> "fill".
    - Câu tự luận dài -> "essay".
-3. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\Delta U = Q + A$, $3,4 \cdot 10^5\text{ J/kg}$).
+3. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\\Delta U = Q + A$, $3,4 \\cdot 10^5\\text{ J/kg}$).
 `;
 
     const parts = [{ text: systemInstruction }];
