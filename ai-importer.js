@@ -1,0 +1,414 @@
+// ai-importer.js - Module AI bóc tách đề (Text + Ảnh) sang JSON & nạp trực tiếp vào Exam Hub
+(function () {
+  const GEMINI_KEY_STORAGE = "exam_hub_v4_gemini_key";
+  const DEFAULT_MODEL = "gemini-2.5-flash";
+
+  let aiSelectedImages = []; // Lưu danh sách { dataUrl, mimeType, base64, name }
+
+  function getGeminiKey() {
+    return (localStorage.getItem(GEMINI_KEY_STORAGE) || "").trim();
+  }
+
+  function saveGeminiKey(key) {
+    localStorage.setItem(GEMINI_KEY_STORAGE, String(key || "").trim());
+  }
+
+  // 1. Tạo UI: nút mở AI trên menu, ô nhập API Key trong modal Gist, và Modal AI Importer
+  function injectAIControls() {
+    // 1a. Thêm nút "AI Bóc tách đề" vào dropdown menu góc trên bên phải
+    const dropdown = document.getElementById("headerDropdownMenu");
+    if (dropdown && !document.getElementById("btnOpenAiImporter")) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "nav-btn primary-pill";
+      btn.id = "btnOpenAiImporter";
+      btn.setAttribute("role", "menuitem");
+      btn.innerHTML = "<span>✨ AI Bóc tách đề</span>";
+      btn.onclick = () => {
+        dropdown.classList.remove("open");
+        document.getElementById("btnHeaderMenuToggle")?.setAttribute("aria-expanded", "false");
+        openAiImporterModal();
+      };
+      // Chèn ngay dưới nút Dán JSON
+      const pasteBtn = document.getElementById("btnPasteJson");
+      if (pasteBtn && pasteBtn.nextSibling) {
+        dropdown.insertBefore(btn, pasteBtn.nextSibling);
+      } else {
+        dropdown.appendChild(btn);
+      }
+    }
+
+    // 1b. Thêm ô nhập Gemini API Key vào modal Gist (chỉ lưu localStorage, không đẩy lên Gist)
+    const gistInput = document.getElementById("gistId");
+    if (gistInput && !document.getElementById("geminiApiKeyInput")) {
+      const wrapper = document.createElement("div");
+      wrapper.style.marginBottom = "14px";
+      wrapper.style.paddingTop = "10px";
+      wrapper.style.borderTop = "1px dashed var(--border)";
+      wrapper.innerHTML = `
+        <label class="muted" style="display:block; margin-bottom:5px;">
+          <b>Gemini API Key</b> <span style="font-size:0.78rem;">(Chỉ lưu trên trình duyệt này, không đẩy lên Gist):</span>
+        </label>
+        <div style="display:flex; gap:6px;">
+          <input type="password" id="geminiApiKeyInput" placeholder="AIzaSy..." value="${getGeminiKey()}" />
+          <button type="button" class="secondary" id="btnSaveGeminiKeyInline" style="white-space:nowrap;">Lưu Key</button>
+        </div>
+      `;
+      gistInput.parentElement.insertAdjacentElement("afterend", wrapper);
+
+      document.getElementById("btnSaveGeminiKeyInline").onclick = () => {
+        const val = document.getElementById("geminiApiKeyInput").value;
+        saveGeminiKey(val);
+        if (typeof showToast === "function") showToast("Đã lưu Gemini API Key vào trình duyệt!");
+      };
+    }
+
+    // 1c. Tạo Modal AI Bóc tách đề
+    if (!document.getElementById("aiImporterModal")) {
+      const modalBackdrop = document.createElement("div");
+      modalBackdrop.className = "modal-backdrop";
+      modalBackdrop.id = "aiImporterModal";
+      modalBackdrop.innerHTML = `
+        <div class="modal" style="max-width: 640px;">
+          <div class="card-title">
+            <span>✨ AI Bóc tách đề (Text & Ảnh) → JSON</span>
+            <button type="button" class="secondary" style="padding:4px 9px;" id="btnCloseAiModal">✕</button>
+          </div>
+
+          <div style="margin-bottom:10px;">
+            <label class="muted" style="display:block; margin-bottom:4px;">
+              <b>Gemini API Key:</b> <span style="font-size:0.76rem;">(Tự động lưu trên máy của bạn)</span>
+            </label>
+            <input type="password" id="aiModalKeyInput" placeholder="Dán mã AIzaSy... vào đây" value="${getGeminiKey()}" />
+          </div>
+
+          <div class="radio-group" style="margin-bottom:10px;">
+            <label class="radio-option">
+              <input type="radio" name="aiImportMode" value="new" checked />
+              <span>Tạo đề / bài tập mới</span>
+            </label>
+            <label class="radio-option">
+              <input type="radio" name="aiImportMode" value="append" />
+              <span>Cộng dồn vào đề đã có</span>
+            </label>
+            <div id="aiAppendTargetWrap" style="display:none; padding-left:24px; margin-top:2px;">
+              <select id="aiAppendTargetSelect"></select>
+            </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:10px;">
+            <div>
+              <label class="muted" style="font-size:0.78rem; display:block; margin-bottom:3px;">Môn học (để trống AI tự đoán):</label>
+              <select id="aiSubjectHint">
+                <option value="">Tự động nhận diện</option>
+                <option value="Toán">Toán</option>
+                <option value="Lý">Lý</option>
+                <option value="Anh">Anh</option>
+              </select>
+            </div>
+            <div>
+              <label class="muted" style="font-size:0.78rem; display:block; margin-bottom:3px;">Tên đề (tùy chọn):</label>
+              <input type="text" id="aiTitleHint" placeholder="vd: Đề ôn Nhiệt học số 2" />
+            </div>
+          </div>
+
+          <div style="margin-bottom:10px;">
+            <label class="muted" style="display:block; margin-bottom:4px;"><b>1. Dán nội dung đề / đáp án thô (nếu có):</b></label>
+            <textarea id="aiRawTextInput" rows="5" placeholder="Dán câu hỏi, các lựa chọn A B C D, hoặc lời giải vào đây..."></textarea>
+          </div>
+
+          <div style="margin-bottom:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px; flex-wrap:wrap; gap:6px;">
+              <label class="muted"><b>2. Ảnh chụp đề / đồ thị / mạch điện:</b></label>
+              <label class="secondary" style="padding:5px 10px; font-size:0.78rem; border-radius:8px; cursor:pointer; border:1px solid var(--border); background:var(--card-bg-2); color:var(--ink);">
+                <span>+ Chọn ảnh từ máy</span>
+                <input type="file" id="aiImageFileInput" accept="image/*" multiple hidden />
+              </label>
+            </div>
+            <div id="aiPasteDropZone" tabindex="0" style="border:1.5px dashed var(--green-border); border-radius:10px; padding:10px; text-align:center; background:rgba(34,197,94,0.05); cursor:pointer;">
+              <span class="muted" style="font-size:0.8rem;">Bấm vào đây rồi nhấn <span class="kbd-chip">Ctrl+V</span> để dán ảnh chụp màn hình, hoặc kéo thả ảnh vào</span>
+            </div>
+            <div id="aiImagePreviewGrid" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;"></div>
+          </div>
+
+          <div id="aiStatusBanner" class="muted" style="display:none; padding:9px 12px; border-radius:9px; background:var(--bg-elevated); border:1px solid var(--border); margin-bottom:10px;"></div>
+
+          <div style="display:flex; justify-content:flex-end; gap:8px;">
+            <button type="button" class="secondary" id="btnCancelAiModal">Đóng</button>
+            <button type="button" id="btnRunAiParse">✨ Bóc tách & Nạp vào Web</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modalBackdrop);
+      bindAiModalEvents();
+    }
+  }
+
+  function openAiImporterModal() {
+    document.getElementById("aiModalKeyInput").value = getGeminiKey();
+    const targetSelect = document.getElementById("aiAppendTargetSelect");
+    if (typeof state !== "undefined" && Array.isArray(state.exams)) {
+      targetSelect.innerHTML = state.exams.map(ex =>
+        `<option value="${ex.id}" ${ex.id === state.activeExamId ? "selected" : ""}>${ex.title} (${ex.bai_tap.length} câu)</option>`
+      ).join("");
+      const appendRadio = document.querySelector('input[name="aiImportMode"][value="append"]');
+      if (appendRadio) appendRadio.disabled = state.exams.length === 0;
+    }
+    document.getElementById("aiImporterModal").classList.add("open");
+  }
+
+  function closeAiImporterModal() {
+    document.getElementById("aiImporterModal")?.classList.remove("open");
+  }
+
+  async function addImageFilesToAiQueue(files) {
+    for (const file of files) {
+      if (!file.type.startsWith("image/")) continue;
+      // Tận dụng hàm compressImageToBase64 có sẵn trong index.html nếu có
+      const dataUrl = typeof compressImageToBase64 === "function"
+        ? await compressImageToBase64(file, { maxWidth: 1280, maxHeight: 1280, quality: 0.85 })
+        : await new Promise((res) => {
+            const r = new FileReader();
+            r.onload = () => res(r.result);
+            r.readAsDataURL(file);
+          });
+
+      const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (match) {
+        aiSelectedImages.push({
+          dataUrl,
+          mimeType: match[1],
+          base64: match[2],
+          name: file.name || `anh-${aiSelectedImages.length + 1}.png`
+        });
+      }
+    }
+    renderAiImagePreviews();
+  }
+
+  function renderAiImagePreviews() {
+    const grid = document.getElementById("aiImagePreviewGrid");
+    if (!grid) return;
+    grid.innerHTML = aiSelectedImages.map((img, idx) => `
+      <div style="position:relative; border:1px solid var(--border); border-radius:8px; padding:4px; background:var(--bg-elevated);">
+        <img src="${img.dataUrl}" style="width:74px; height:58px; object-fit:cover; border-radius:6px; display:block;" />
+        <button type="button" data-remove-ai-img="${idx}" style="position:absolute; top:-6px; right:-6px; width:20px; height:20px; padding:0; border-radius:50%; background:var(--danger); color:#fff; border:none; font-size:0.7rem;">✕</button>
+      </div>
+    `).join("");
+
+    grid.querySelectorAll("[data-remove-ai-img]").forEach(btn => {
+      btn.onclick = () => {
+        const idx = parseInt(btn.getAttribute("data-remove-ai-img"), 10);
+        aiSelectedImages.splice(idx, 1);
+        renderAiImagePreviews();
+      };
+    });
+  }
+
+  function bindAiModalEvents() {
+    document.getElementById("btnCloseAiModal").onclick = closeAiImporterModal;
+    document.getElementById("btnCancelAiModal").onclick = closeAiImporterModal;
+
+    document.querySelectorAll('input[name="aiImportMode"]').forEach(r => {
+      r.onchange = () => {
+        const isAppend = document.querySelector('input[name="aiImportMode"]:checked')?.value === "append";
+        document.getElementById("aiAppendTargetWrap").style.display = isAppend ? "block" : "none";
+      };
+    });
+
+    const fileInput = document.getElementById("aiImageFileInput");
+    fileInput.onchange = async (e) => {
+      await addImageFilesToAiQueue(Array.from(e.target.files || []));
+      e.target.value = "";
+    };
+
+    const dropZone = document.getElementById("aiPasteDropZone");
+    dropZone.onclick = () => fileInput.click();
+    dropZone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropZone.style.borderColor = "var(--green-bright)";
+    });
+    dropZone.addEventListener("dragleave", () => {
+      dropZone.style.borderColor = "var(--green-border)";
+    });
+    dropZone.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dropZone.style.borderColor = "var(--green-border)";
+      await addImageFilesToAiQueue(Array.from(e.dataTransfer?.files || []));
+    });
+
+    // Bắt sự kiện Ctrl+V khi modal AI đang mở (chặn sự kiện paste mặc định của web)
+    document.addEventListener("paste", async (e) => {
+      const modal = document.getElementById("aiImporterModal");
+      if (!modal || !modal.classList.contains("open")) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imgFiles = [];
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) imgFiles.push(f);
+        }
+      }
+      if (imgFiles.length > 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        await addImageFilesToAiQueue(imgFiles);
+        if (typeof showToast === "function") showToast(`Đã thêm ${imgFiles.length} ảnh vào hàng đợi AI!`);
+      }
+    }, true);
+
+    document.getElementById("btnRunAiParse").onclick = runAiExtraction;
+  }
+
+  async function runAiExtraction() {
+    const keyInput = document.getElementById("aiModalKeyInput").value.trim();
+    if (keyInput) saveGeminiKey(keyInput);
+    const apiKey = getGeminiKey();
+
+    if (!apiKey) {
+      if (typeof showToast === "function") showToast("Vui lòng nhập Gemini API Key trước!");
+      return;
+    }
+
+    const rawText = document.getElementById("aiRawTextInput").value.trim();
+    if (!rawText && aiSelectedImages.length === 0) {
+      if (typeof showToast === "function") showToast("Hãy dán nội dung đề hoặc thêm ít nhất 1 ảnh!");
+      return;
+    }
+
+    const subjectHint = document.getElementById("aiSubjectHint").value;
+    const titleHint = document.getElementById("aiTitleHint").value.trim();
+    const statusEl = document.getElementById("aiStatusBanner");
+    const runBtn = document.getElementById("btnRunAiParse");
+
+    statusEl.style.display = "block";
+    statusEl.style.color = "var(--green-bright)";
+    statusEl.textContent = "⏳ Gemini đang đọc đề, phân tích hình ảnh và chuẩn hóa JSON...";
+    runBtn.disabled = true;
+
+    const systemInstruction = `
+Bạn là công cụ chuyển đổi đề thi THPTQG Việt Nam sang định dạng JSON chuẩn cho ứng dụng Exam Hub.
+CHỈ trả về duy nhất 1 JSON Object hợp lệ, KHÔNG bọc trong markdown \`\`\`json, KHÔNG thêm lời dẫn.
+
+Cấu trúc JSON bắt buộc:
+{
+  "id": "ma-de-ngan-gon",
+  "title": "${titleHint || "Tên đề phù hợp nội dung"}",
+  "subject": "${subjectHint || "Toán hoặc Lý hoặc Anh hoặc Khác"}",
+  "chapter": "Tên chương / chuyên đề nếu nhận diện được",
+  "ly_thuyet": [
+    { "heading": "Tiêu đề tóm tắt (nếu đề có phần lý thuyết)", "content": "Nội dung..." }
+  ],
+  "bai_tap": [
+    {
+      "id": "q1",
+      "type": "mcq",
+      "question": "Nội dung câu hỏi (dùng LaTeX $...$ cho công thức toán/lý)",
+      "options": ["A. ...", "B. ...", "C. ...", "D. ..."]
+    },
+    {
+      "id": "q2",
+      "type": "true_false",
+      "question": "Câu dẫn chung của câu Đúng/Sai",
+      "items": [
+        { "key": "a", "text": "Mệnh đề a" },
+        { "key": "b", "text": "Mệnh đề b" },
+        { "key": "c", "text": "Mệnh đề c" },
+        { "key": "d", "text": "Mệnh đề d" }
+      ]
+    },
+    {
+      "id": "q3",
+      "type": "fill",
+      "question": "Câu hỏi trả lời ngắn / điền số",
+      "placeholder": "Nhập đáp án số"
+    }
+  ],
+  "dap_an_giai_thich": {
+    "q1": { "answer": "A. ...", "explanation": "Giải thích ngắn gọn, rõ ràng" },
+    "q2": {
+      "answers": { "a": "Đúng", "b": "Sai", "c": "Đúng", "d": "Sai" },
+      "explanation": "Giải thích tổng quát",
+      "item_explanations": { "a": "...", "b": "...", "c": "...", "d": "..." }
+    },
+    "q3": { "answer": "1.5", "explanation": "Cách tính ra kết quả" }
+  }
+}
+
+Quy tắc quan trọng:
+1. Nếu đề gốc có sẵn đáp án/lời giải, hãy trích xuất chính xác. Nếu đề gốc CHƯA có đáp án/lời giải, hãy tự giải chính xác từng câu dựa trên cả văn bản và hình ảnh (đồ thị, bảng số liệu, mạch điện) rồi điền vào "dap_an_giai_thich".
+2. Phân loại đúng "type":
+   - Trắc nghiệm 4 lựa chọn A, B, C, D -> "mcq" (options phải bắt đầu bằng "A. ", "B. ", "C. ", "D. ").
+   - Câu hỏi có các ý a), b), c), d) yêu cầu xét Đúng/Sai -> "true_false".
+   - Câu hỏi điền số / trả lời ngắn -> "fill".
+   - Câu tự luận dài -> "essay".
+3. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\\Delta U = Q + A$, $3,4 \\cdot 10^5\\text{ J/kg}$).
+`;
+
+    const parts = [{ text: systemInstruction }];
+    if (rawText) {
+      parts.push({ text: "Nội dung văn bản đề bài:
+" + rawText });
+    }
+    aiSelectedImages.forEach((img, i) => {
+      parts.push({ text: `Hình ảnh số ${i + 1}:` });
+      parts.push({
+        inline_data: {
+          mime_type: img.mimeType,
+          data: img.base64
+        }
+      });
+    });
+
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts }],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: "application/json"
+          }
+        })
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error?.message || `Lỗi API (${res.status})`);
+      }
+
+      let rawJsonStr = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      rawJsonStr = rawJsonStr.replace(/^```json\s*/i, "").replace(/```\s*$/i, "").trim();
+      const parsedExam = JSON.parse(rawJsonStr);
+
+      const mode = document.querySelector('input[name="aiImportMode"]:checked')?.value || "new";
+      if (mode === "append") {
+        const targetId = document.getElementById("aiAppendTargetSelect").value;
+        appendExamToExisting(targetId, parsedExam);
+      } else {
+        addExamToLibrary(parsedExam);
+      }
+
+      // Reset form sau khi nạp thành công
+      document.getElementById("aiRawTextInput").value = "";
+      aiSelectedImages = [];
+      renderAiImagePreviews();
+      statusEl.style.display = "none";
+      closeAiImporterModal();
+    } catch (err) {
+      statusEl.style.color = "var(--danger)";
+      statusEl.textContent = "❌ Lỗi: " + (err.message || "Không thể bóc tách đề.");
+    } finally {
+      runBtn.disabled = false;
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", injectAIControls);
+  } else {
+    injectAIControls();
+  }
+})();
