@@ -261,13 +261,30 @@
   async function addImageFilesToAiQueue(files) {
     for (const file of files) {
       if (!file || !file.type || !file.type.startsWith("image/")) continue;
-      const dataUrl = typeof compressImageToBase64 === "function"
-        ? await compressImageToBase64(file, { maxWidth: 1280, maxHeight: 1280, quality: 0.85 })
-        : await new Promise((res) => {
-            const r = new FileReader();
-            r.onload = () => res(r.result);
-            r.readAsDataURL(file);
-          });
+      const rawDataUrl = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onerror = () => rej(new Error("Không đọc được file ảnh."));
+        r.onload = () => res(r.result);
+        r.readAsDataURL(file);
+      });
+      const dataUrl = await new Promise((res) => {
+        const img = new Image();
+        img.onload = () => {
+          const ratio = Math.min(1, 1280 / img.width, 1280 / img.height);
+          const w = Math.max(1, Math.round(img.width * ratio));
+          const h = Math.max(1, Math.round(img.height * ratio));
+          const c = document.createElement("canvas");
+          c.width = w;
+          c.height = h;
+          const ctx = c.getContext("2d");
+          ctx.fillStyle = "#FFFFFF";
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          res(c.toDataURL("image/jpeg", 0.85));
+        };
+        img.onerror = () => res(rawDataUrl);
+        img.src = rawDataUrl;
+      });
 
       const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
       if (match) {
@@ -447,6 +464,96 @@
     document.getElementById("btnRunAiParse").onclick = runAiExtraction;
   }
 
+  function repairGeminiJsonString(rawStr) {
+    let s = String(rawStr || "")
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/```\s*$/i, "")
+      .trim();
+
+    // Remove trailing commas before } or ]
+    s = s.replace(/,\s*([}\]])/g, "$1");
+
+    // Escape invalid backslashes inside double-quoted strings (e.g. LaTeX \text, \frac, \Delta, \alpha)
+    // Valid JSON escapes after \ are: " \ / b f n r t uXXXX
+    let out = "";
+    let inString = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (!inString) {
+        if (ch === '"') inString = true;
+        out += ch;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === "\\") {
+        const next = s[i + 1] || "";
+        if (next === "u" && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) {
+          out += ch;
+        } else if (['"', "\\", "/", "b", "f", "n", "r", "t"].includes(next)) {
+          // If it's \t followed by 'ext' (LaTeX \text), escape the backslash so \t doesn't become a tab
+          if (next === "t" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
+            out += "\\\\";
+          } else if (next === "f" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
+            out += "\\\\";
+          } else if (next === "b" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
+            out += "\\\\";
+          } else if (next === "r" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
+            out += "\\\\";
+          } else if (next === "n" && /^[a-zA-Z]/.test(s.slice(i + 2, i + 3))) {
+            out += "\\\\";
+          } else {
+            out += ch;
+          }
+        } else {
+          out += "\\\\";
+        }
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        continue;
+      }
+      out += ch;
+    }
+
+    // Also fix trailing commas again after string cleanup
+    out = out.replace(/,\s*([}\]])/g, "$1");
+    return out;
+  }
+
+  function parseGeminiExamJson(rawText) {
+    try {
+      const cleaned = String(rawText || "")
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/```\s*$/i, "")
+        .trim();
+      return JSON.parse(cleaned);
+    } catch (_) {
+      const repaired = repairGeminiJsonString(rawText);
+      try {
+        return JSON.parse(repaired);
+      } catch (err2) {
+        // Fallback: extract outermost {...} block
+        const start = repaired.indexOf("{");
+        const end = repaired.lastIndexOf("}");
+        if (start !== -1 && end !== -1 && end > start) {
+          const sliced = repaired.slice(start, end + 1).replace(/,\s*([}\]])/g, "$1");
+          return JSON.parse(sliced);
+        }
+        throw err2;
+      }
+    }
+  }
+
   async function runAiExtraction() {
     const keyInput = document.getElementById("aiModalKeyInput").value.trim();
     if (keyInput) saveGeminiKey(keyInput);
@@ -460,7 +567,8 @@
     const rawText = document.getElementById("aiRawTextInput").value.trim();
     const attachedText = aiAttachedFiles
       .filter(f => f.textContent && f.textContent.trim())
-      .map(f => `--- File: ${f.name} ---\n${f.textContent.trim()}`)
+      .map(f => `--- File: ${f.name} ---
+${f.textContent.trim()}`)
       .join("\n\n");
 
     const combinedText = [attachedText, rawText].filter(Boolean).join("\n\n");
@@ -533,7 +641,7 @@ Quy tắc quan trọng:
    - Câu hỏi có các ý a), b), c), d) yêu cầu xét Đúng/Sai -> "true_false".
    - Câu hỏi điền số / trả lời ngắn -> "fill".
    - Câu tự luận dài -> "essay".
-3. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\\Delta U = Q + A$, $3,4 \\cdot 10^5\\text{ J/kg}$).
+3. Công thức toán/lý viết gọn bằng ký hiệu $...$ (ví dụ: $\Delta U = Q + A$, $3,4 \cdot 10^5\text{ J/kg}$).
 `;
 
     const parts = [{ text: systemInstruction }];
@@ -569,9 +677,8 @@ Quy tắc quan trọng:
         throw new Error(data.error?.message || `Lỗi API (${res.status})`);
       }
 
-      let rawJsonStr = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      rawJsonStr = rawJsonStr.replace(/^```json\s*/i, "").replace(/```\s*$/i, "").trim();
-      const parsedExam = JSON.parse(rawJsonStr);
+      const rawJsonStr = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const parsedExam = parseGeminiExamJson(rawJsonStr);
 
       const mode = document.querySelector('input[name="aiImportMode"]:checked')?.value || "new";
       if (mode === "append") {
